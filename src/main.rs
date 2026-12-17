@@ -281,7 +281,12 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Microboost",
         options,
-        Box::new(|_cc| Ok(Box::new(MicroboostApp::new()))),
+        Box::new(|cc| {
+            if Lang::detect() == Lang::Zh {
+                i18n::install_cjk_font(&cc.egui_ctx);
+            }
+            Ok(Box::new(MicroboostApp::new()))
+        }),
     )
 }
 

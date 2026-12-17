@@ -37,3 +37,37 @@ pub const CALIBRATION_PHRASES_ZH: &[&str] = &[
     "春天来了，河边的柳树发出了嫩芽。",
     "我正在录制视频，希望声音清晰又响亮。",
 ];
+/// Load a system CJK font as a fallback so Chinese text renders correctly.
+pub fn install_cjk_font(ctx: &eframe::egui::Context) {
+    use eframe::egui;
+    use std::sync::Arc;
+
+    const CANDIDATES: &[(&str, u32)] = &[
+        ("C:\\Windows\\Fonts\\msyh.ttc", 0),
+        ("C:\\Windows\\Fonts\\simhei.ttf", 0),
+        ("C:\\Windows\\Fonts\\Deng.ttf", 0),
+        ("C:\\Windows\\Fonts\\simsun.ttc", 0),
+    ];
+
+    for (path, index) in CANDIDATES {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut fonts = egui::FontDefinitions::default();
+        let mut data = egui::FontData::from_owned(bytes);
+        data.index = *index;
+        fonts
+            .font_data
+            .insert("cjk".to_string(), Arc::new(data));
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .push("cjk".to_string());
+        }
+        ctx.set_fonts(fonts);
+        return;
+    }
+}
+
