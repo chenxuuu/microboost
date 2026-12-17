@@ -2,6 +2,8 @@
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use eframe::egui;
+mod i18n;
+use i18n::{Lang, CALIBRATION_PHRASES_EN, CALIBRATION_PHRASES_ZH};
 use microboost::{noise_gate, SpscRing, RING_SIZE};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -78,6 +80,7 @@ mod profiles {
 
 /// VB-CABLE auto-setup
 mod vbcable {
+    use crate::i18n::Lang;
     use std::path::PathBuf;
     use std::process::Command;
     use std::sync::{Arc, Mutex};
@@ -105,7 +108,7 @@ mod vbcable {
     }
 
     /// Download VB-CABLE zip
-    pub fn download(status: &Arc<Mutex<String>>) -> Result<PathBuf, String> {
+    pub fn download(status: &Arc<Mutex<String>>, lang: Lang) -> Result<PathBuf, String> {
         let dir = app_dir();
         let _ = std::fs::create_dir_all(&dir);
         let zip_path = dir.join("VBCABLE_Driver_Pack.zip");
@@ -118,7 +121,7 @@ mod vbcable {
             }
         }
 
-        *status.lock().unwrap() = "Downloading VB-CABLE...".to_string();
+        *status.lock().unwrap() = lang.t("Downloading VB-CABLE...", "正在下载 VB-CABLE...").to_string();
 
         // Use PowerShell to download (available on all modern Windows)
         let result = Command::new("powershell")
@@ -140,18 +143,18 @@ mod vbcable {
             Ok(output) if output.status.success() && zip_path.exists() => Ok(zip_path),
             Ok(output) => {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(format!("Download failed: {}", err))
+                Err(match lang { Lang::Zh => format!("下载失败：{}", err), Lang::En => format!("Download failed: {}", err) })
             }
-            Err(e) => Err(format!("Could not run PowerShell: {}", e)),
+            Err(e) => Err(match lang { Lang::Zh => format!("无法运行 PowerShell：{}", e), Lang::En => format!("Could not run PowerShell: {}", e) }),
         }
     }
 
     /// Extract the zip and run the installer with admin privileges
-    pub fn install(zip_path: &PathBuf, status: &Arc<Mutex<String>>) -> Result<(), String> {
+    pub fn install(zip_path: &PathBuf, status: &Arc<Mutex<String>>, lang: Lang) -> Result<(), String> {
         let dir = app_dir().join("vbcable");
         let _ = std::fs::create_dir_all(&dir);
 
-        *status.lock().unwrap() = "Extracting VB-CABLE...".to_string();
+        *status.lock().unwrap() = lang.t("Extracting VB-CABLE...", "正在解压 VB-CABLE...").to_string();
 
         // Extract using PowerShell
         let extract = Command::new("powershell")
@@ -169,20 +172,20 @@ mod vbcable {
             .output();
 
         if extract.is_err() || !extract.as_ref().unwrap().status.success() {
-            return Err("Failed to extract VB-CABLE".to_string());
+            return Err(lang.t("Failed to extract VB-CABLE", "解压 VB-CABLE 失败").to_string());
         }
 
         // Find the 64-bit setup exe
         let setup_exe = dir.join("VBCABLE_Setup_x64.exe");
         if !setup_exe.exists() {
-            return Err(format!(
-                "Setup not found at {}. Check extraction.",
-                setup_exe.display()
-            ));
+            return Err(match lang {
+                Lang::Zh => format!("未找到安装程序：{}，请检查解压结果。", setup_exe.display()),
+                Lang::En => format!("Setup not found at {}. Check extraction.", setup_exe.display()),
+            });
         }
 
         *status.lock().unwrap() =
-            "Installing VB-CABLE (admin prompt)...".to_string();
+            lang.t("Installing VB-CABLE (admin prompt)...", "正在安装 VB-CABLE（需要管理员权限）...").to_string();
 
         // Run installer elevated (will trigger UAC prompt)
         let install = Command::new("powershell")
@@ -206,14 +209,62 @@ mod vbcable {
                     Ok(())
                 } else {
                     // Device might need a restart of audio service
-                    Err("Installed but device not yet visible. Try restarting the app.".to_string())
+                    Err(lang.t("Installed but device not yet visible. Try restarting the app.", "已安装但设备尚未出现，请重启应用。").to_string())
                 }
             }
             Ok(output) => {
                 let err = String::from_utf8_lossy(&output.stderr);
-                Err(format!("Install failed: {}", err))
+                Err(match lang { Lang::Zh => format!("安装失败：{}", err), Lang::En => format!("Install failed: {}", err) })
             }
-            Err(e) => Err(format!("Could not launch installer: {}", e)),
+            Err(e) => Err(match lang { Lang::Zh => format!("无法启动安装程序：{}", e), Lang::En => format!("Could not launch installer: {}", e) }),
+        }
+    }
+
+    /// Make sure the CABLE Input playback endpoint is not muted.
+    /// Returns Ok(true) if it was muted and has been unmuted.
+    pub fn ensure_input_unmuted() -> Result<bool, String> {
+        use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{eRender, IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE};
+        use windows::Win32::System::Com::StructuredStorage::PropVariantToStringAlloc;
+        use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemFree, CLSCTX_ALL, COINIT_APARTMENTTHREADED, STGM_READ};
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| format!("COM init failed: {}", e))?;
+            let collection = enumerator
+                .EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)
+                .map_err(|e| format!("Enumerate endpoints failed: {}", e))?;
+            let count = collection.GetCount().unwrap_or(0);
+            for i in 0..count {
+                let Ok(device) = collection.Item(i) else { continue };
+                let Ok(store) = device.OpenPropertyStore(STGM_READ) else { continue };
+                let Ok(prop) = store.GetValue(&PKEY_Device_FriendlyName) else { continue };
+                let Ok(name_ptr) = PropVariantToStringAlloc(&prop) else { continue };
+                let name = name_ptr.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(name_ptr.0 as *const core::ffi::c_void));
+                if !name.to_lowercase().contains("cable input") {
+                    continue;
+                }
+                let Ok(vol) = device.Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None) else { continue };
+                let mut changed = false;
+                let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                if muted {
+                    vol.SetMute(false, std::ptr::null())
+                        .map_err(|e| format!("Unmute failed: {}", e))?;
+                    changed = true;
+                }
+                if let Ok(level) = vol.GetMasterVolumeLevelScalar() {
+                    if level <= 0.0 {
+                        let _ = vol.SetMasterVolumeLevelScalar(1.0, std::ptr::null());
+                        changed = true;
+                    }
+                }
+                return Ok(changed);
+            }
+            Err("CABLE Input not found".to_string())
         }
     }
 }
@@ -254,17 +305,19 @@ enum CalibrationPhase {
     },
 }
 
-const CALIBRATION_PHRASES: &[&str] = &[
-    "Hello, testing one two three. This is my normal speaking voice.",
-    "The quick brown fox jumps over the lazy dog near the river bank.",
-    "I'm recording a video and want my audio to sound clear and loud.",
-];
+fn calibration_phrases(lang: Lang) -> &'static [&'static str] {
+    match lang {
+        Lang::En => CALIBRATION_PHRASES_EN,
+        Lang::Zh => CALIBRATION_PHRASES_ZH,
+    }
+}
 
 /// YouTube recommended voice target: ~-16 dBFS RMS (0.16 linear)
 const TARGET_RMS: f32 = 0.16;
 
 
 struct MicroboostApp {
+    lang: Lang,
     host: cpal::Host,
     input_devices: Vec<String>,
     output_devices: Vec<String>,
@@ -332,10 +385,18 @@ struct MicroboostApp {
 
 impl MicroboostApp {
     fn new() -> Self {
+        let lang = Lang::detect();
         let host = cpal::default_host();
         let (input_devices, output_devices) = Self::enumerate_devices(&host);
 
         let cable_installed = vbcable::is_installed();
+        if cable_installed {
+            match vbcable::ensure_input_unmuted() {
+                Ok(true) => eprintln!("CABLE Input was muted — unmuted automatically"),
+                Ok(false) => {}
+                Err(e) => eprintln!("CABLE Input mute check failed: {}", e),
+            }
+        }
         let selected_output = Self::find_cable_output(&output_devices).unwrap_or(0);
 
         let device_profiles = profiles::load();
@@ -376,6 +437,7 @@ impl MicroboostApp {
         };
 
         Self {
+            lang,
             host,
             input_devices,
             output_devices,
@@ -383,7 +445,7 @@ impl MicroboostApp {
             selected_output,
             boost,
             is_active: false,
-            status: Arc::new(Mutex::new("Ready".to_string())),
+            status: Arc::new(Mutex::new(lang.t("Ready", "就绪").to_string())),
             setup_state: if cable_installed {
                 SetupState::Ready
             } else {
@@ -529,20 +591,24 @@ impl MicroboostApp {
                 .input_devices
                 .get(self.selected_input)
                 .cloned()
-                .unwrap_or("none".to_string());
-            *self.status.lock().unwrap() =
-                format!("Device changed — switched to {}", dev_name);
+                .unwrap_or_else(|| self.lang.t("none", "无").to_string());
+            *self.status.lock().unwrap() = match self.lang {
+                Lang::Zh => format!("设备已切换为 {}", dev_name),
+                Lang::En => format!("Device changed — switched to {}", dev_name),
+            };
         }
     }
 
     fn start_vbcable_install(&mut self) {
         self.setup_state = SetupState::Downloading;
         let status = self.status.clone();
+        let lang = self.lang;
 
         self.setup_thread = Some(std::thread::spawn(move || {
-            let zip = vbcable::download(&status)?;
-            vbcable::install(&zip, &status)?;
-            *status.lock().unwrap() = "VB-CABLE installed!".to_string();
+            let zip = vbcable::download(&status, lang)?;
+            vbcable::install(&zip, &status, lang)?;
+            *status.lock().unwrap() =
+                lang.t("VB-CABLE installed!", "VB-CABLE 安装完成！").to_string();
             Ok(())
         }));
     }
@@ -561,7 +627,7 @@ impl MicroboostApp {
                     }
                     Err(_) => {
                         self.setup_state =
-                            SetupState::Failed("Setup thread panicked".to_string());
+                            SetupState::Failed(self.lang.t("Setup thread panicked", "安装线程异常退出").to_string());
                     }
                 }
             }
@@ -580,11 +646,10 @@ impl MicroboostApp {
                 .get(self.selected_output)
                 .cloned()
                 .unwrap_or_default();
-            *self.status.lock().unwrap() = format!(
-                "Boosting {:.0}x -> {}",
-                self.boost as f32 / 100.0,
-                out_name
-            );
+            *self.status.lock().unwrap() = match self.lang {
+                Lang::Zh => format!("增强 {:.0}x -> {}", self.boost as f32 / 100.0, out_name),
+                Lang::En => format!("Boosting {:.0}x -> {}", self.boost as f32 / 100.0, out_name),
+            };
             return;
         }
 
@@ -602,7 +667,7 @@ impl MicroboostApp {
         let (input_device, output_device) = match (input_device, output_device) {
             (Some(i), Some(o)) => (i, o),
             _ => {
-                *self.status.lock().unwrap() = "Could not open audio devices".to_string();
+                *self.status.lock().unwrap() = self.lang.t("Could not open audio devices", "无法打开音频设备").to_string();
                 return;
             }
         };
@@ -610,7 +675,7 @@ impl MicroboostApp {
         let in_config = match input_device.default_input_config() {
             Ok(c) => c,
             Err(e) => {
-                *self.status.lock().unwrap() = format!("Input config error: {}", e);
+                *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("输入设备配置错误：{}", e), Lang::En => format!("Input config error: {}", e) };
                 return;
             }
         };
@@ -618,7 +683,7 @@ impl MicroboostApp {
         let out_supported = match output_device.default_output_config() {
             Ok(c) => c,
             Err(e) => {
-                *self.status.lock().unwrap() = format!("Output config error: {}", e);
+                *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("输出设备配置错误：{}", e), Lang::En => format!("Output config error: {}", e) };
                 return;
             }
         };
@@ -730,24 +795,35 @@ impl MicroboostApp {
                         .get(self.selected_output)
                         .cloned()
                         .unwrap_or_default();
-                    *self.status.lock().unwrap() = format!(
-                        "Boosting {:.1}x -> {} ({}Hz {}ch -> {}Hz {}ch)",
-                        self.boost as f32 / 100.0,
-                        out_name,
-                        in_sample_rate.0,
-                        in_channels,
-                        out_sample_rate.0,
-                        out_channels,
-                    );
+                    *self.status.lock().unwrap() = match self.lang {
+                        Lang::Zh => format!(
+                            "增强 {:.1}x -> {}（{}Hz {}ch -> {}Hz {}ch）",
+                            self.boost as f32 / 100.0,
+                            out_name,
+                            in_sample_rate.0,
+                            in_channels,
+                            out_sample_rate.0,
+                            out_channels,
+                        ),
+                        Lang::En => format!(
+                            "Boosting {:.1}x -> {} ({}Hz {}ch -> {}Hz {}ch)",
+                            self.boost as f32 / 100.0,
+                            out_name,
+                            in_sample_rate.0,
+                            in_channels,
+                            out_sample_rate.0,
+                            out_channels,
+                        ),
+                    };
                 } else {
-                    *self.status.lock().unwrap() = "Failed to start audio streams".to_string();
+                    *self.status.lock().unwrap() = self.lang.t("Failed to start audio streams", "启动音频流失败").to_string();
                 }
             }
             (Err(e), _) => {
-                *self.status.lock().unwrap() = format!("Input stream error: {}", e);
+                *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("输入流错误：{}", e), Lang::En => format!("Input stream error: {}", e) };
             }
             (_, Err(e)) => {
-                *self.status.lock().unwrap() = format!("Output stream error: {}", e);
+                *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("输出流错误：{}", e), Lang::En => format!("Output stream error: {}", e) };
             }
         }
     }
@@ -756,7 +832,7 @@ impl MicroboostApp {
         // Don't kill the streams — just set gain to 1x passthrough
         *self.live_gain.lock().unwrap() = 1.0;
         self.is_active = false;
-        *self.status.lock().unwrap() = "Passthrough (1x)".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Passthrough (1x)", "直通 (1x)").to_string();
     }
 
     fn kill_pipeline(&mut self) {
@@ -765,7 +841,7 @@ impl MicroboostApp {
         *self.input_stream.lock().unwrap() = None;
         *self.output_stream.lock().unwrap() = None;
         self.is_active = false;
-        *self.status.lock().unwrap() = "Stopped".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Stopped", "已停止").to_string();
     }
 
     fn save_current_profile(&mut self) {
@@ -818,11 +894,10 @@ impl MicroboostApp {
                 .get(self.selected_output)
                 .cloned()
                 .unwrap_or_default();
-            *self.status.lock().unwrap() = format!(
-                "Boosting {:.0}x -> {}",
-                self.boost as f32 / 100.0,
-                out_name
-            );
+            *self.status.lock().unwrap() = match self.lang {
+                Lang::Zh => format!("增强 {:.0}x -> {}", self.boost as f32 / 100.0, out_name),
+                Lang::En => format!("Boosting {:.0}x -> {}", self.boost as f32 / 100.0, out_name),
+            };
         }
     }
 
@@ -840,7 +915,7 @@ impl MicroboostApp {
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .subsec_millis() as usize)
-                % CALIBRATION_PHRASES.len();
+                % calibration_phrases(self.lang).len();
 
         let device = self
             .input_devices
@@ -887,7 +962,7 @@ impl MicroboostApp {
                 }
             }
         }
-        *self.status.lock().unwrap() = "Calibrating — speak now...".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Calibrating — speak now...", "正在校准——请说话...").to_string();
     }
 
     fn finish_calibration(&mut self) {
@@ -898,7 +973,7 @@ impl MicroboostApp {
             let samples = self.cal_samples.lock().unwrap();
             if samples.len() < 4800 {
                 self.cal_phase = CalibrationPhase::Idle;
-                *self.status.lock().unwrap() = "Calibration failed — not enough audio".to_string();
+                *self.status.lock().unwrap() = self.lang.t("Calibration failed — not enough audio", "校准失败——音频不足").to_string();
                 return;
             }
 
@@ -912,8 +987,10 @@ impl MicroboostApp {
 
             if voiced.len() < 2400 {
                 self.cal_phase = CalibrationPhase::Idle;
-                *self.status.lock().unwrap() =
-                    "Calibration failed — couldn't detect speech. Try speaking louder.".to_string();
+                *self.status.lock().unwrap() = self.lang.t(
+                    "Calibration failed — couldn't detect speech. Try speaking louder.",
+                    "校准失败——未检测到语音，请大声一点。",
+                ).to_string();
                 return;
             }
 
@@ -938,17 +1015,23 @@ impl MicroboostApp {
             target_db,
         };
         // Pipeline kept running — no need to restart
-        *self.status.lock().unwrap() = format!(
-            "Voice: {:.1} dB -> Boosted: {:.1} dB (target: {:.1} dB)",
-            raw_db, boosted_db, target_db
-        );
+        *self.status.lock().unwrap() = match self.lang {
+            Lang::Zh => format!(
+                "原声：{:.1} dB -> 增强后：{:.1} dB（目标：{:.1} dB）",
+                raw_db, boosted_db, target_db
+            ),
+            Lang::En => format!(
+                "Voice: {:.1} dB -> Boosted: {:.1} dB (target: {:.1} dB)",
+                raw_db, boosted_db, target_db
+            ),
+        };
     }
 
     fn cancel_calibration(&mut self) {
         *self.cal_active.lock().unwrap() = false;
         *self.cal_stream.lock().unwrap() = None;
         self.cal_phase = CalibrationPhase::Idle;
-        *self.status.lock().unwrap() = "Calibration cancelled".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Calibration cancelled", "已取消校准").to_string();
     }
 
     fn start_noise_calibration(&mut self) {
@@ -995,7 +1078,7 @@ impl MicroboostApp {
                 }
             }
         }
-        *self.status.lock().unwrap() = "Noise calibration — stay SILENT...".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Noise calibration — stay SILENT...", "噪声校准——请保持安静...").to_string();
     }
 
     fn finish_noise_calibration(&mut self) {
@@ -1015,14 +1098,21 @@ impl MicroboostApp {
         let mut gate = self.noise_gate.lock().unwrap();
         match gate.finish_calibration(&samples) {
             Ok(db) => {
-                *self.status.lock().unwrap() = format!(
-                    "Noise floor: {:.1} dBFS | Gate threshold: {:.1} dBFS | Gate ON",
-                    db,
-                    gate.threshold_db()
-                );
+                *self.status.lock().unwrap() = match self.lang {
+                    Lang::Zh => format!(
+                        "底噪：{:.1} dBFS | 噪声门阈值：{:.1} dBFS | 噪声门已开启",
+                        db,
+                        gate.threshold_db()
+                    ),
+                    Lang::En => format!(
+                        "Noise floor: {:.1} dBFS | Gate threshold: {:.1} dBFS | Gate ON",
+                        db,
+                        gate.threshold_db()
+                    ),
+                };
             }
             Err(e) => {
-                *self.status.lock().unwrap() = format!("Noise calibration failed: {}", e);
+                *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("噪声校准失败：{}", e), Lang::En => format!("Noise calibration failed: {}", e) };
             }
         }
         drop(gate);
@@ -1039,7 +1129,7 @@ impl MicroboostApp {
         *self.ng_cal_stream.lock().unwrap() = None;
         self.ng_calibrating = false;
         self.ng_cal_start = None;
-        *self.status.lock().unwrap() = "Noise calibration cancelled".to_string();
+        *self.status.lock().unwrap() = self.lang.t("Noise calibration cancelled", "已取消噪声校准").to_string();
     }
 
     fn start_recording(&mut self) {
@@ -1068,7 +1158,7 @@ impl MicroboostApp {
                 }
             });
 
-            *self.status.lock().unwrap() = "Recording from boost pipeline...".to_string();
+            *self.status.lock().unwrap() = self.lang.t("Recording from boost pipeline...", "正在从增强管线录音...").to_string();
         } else {
             // Pipeline not running — open mic directly
             let device = self
@@ -1107,7 +1197,7 @@ impl MicroboostApp {
                     }
                 }
             }
-            *self.status.lock().unwrap() = "Recording test (with boost)...".to_string();
+            *self.status.lock().unwrap() = self.lang.t("Recording test (with boost)...", "正在录制测试（已增强）...").to_string();
         }
     }
 
@@ -1117,7 +1207,7 @@ impl MicroboostApp {
 
         let samples = self.rec_samples.lock().unwrap().clone();
         if samples.is_empty() {
-            *self.status.lock().unwrap() = "No audio recorded".to_string();
+            *self.status.lock().unwrap() = self.lang.t("No audio recorded", "未录制到音频").to_string();
             return;
         }
 
@@ -1147,7 +1237,7 @@ impl MicroboostApp {
                 .map(|s| s.elapsed().as_secs())
                 .unwrap_or(0);
             self.last_recording = Some(path);
-            *self.status.lock().unwrap() = format!("Saved: {}s", elapsed);
+            *self.status.lock().unwrap() = match self.lang { Lang::Zh => format!("已保存：{}秒", elapsed), Lang::En => format!("Saved: {}s", elapsed) };
         }
 
         self.is_recording = false;
@@ -1160,7 +1250,8 @@ impl MicroboostApp {
             let status = self.status.clone();
             let samples = self.rec_samples.clone();
             let sample_rate = self.sample_rate;
-            *status.lock().unwrap() = "Playing...".to_string();
+            let lang = self.lang;
+            *status.lock().unwrap() = lang.t("Playing...", "播放中...").to_string();
 
             let host = cpal::default_host();
             let speaker = host.default_output_device();
@@ -1168,7 +1259,7 @@ impl MicroboostApp {
             let speaker = match speaker {
                 Some(s) => s,
                 None => {
-                    *status.lock().unwrap() = "No speaker found".to_string();
+                    *status.lock().unwrap() = lang.t("No speaker found", "未找到扬声器").to_string();
                     return;
                 }
             };
@@ -1176,7 +1267,7 @@ impl MicroboostApp {
             let out_config = match speaker.default_output_config() {
                 Ok(c) => c,
                 Err(e) => {
-                    *status.lock().unwrap() = format!("Speaker error: {}", e);
+                    *status.lock().unwrap() = match lang { Lang::Zh => format!("扬声器错误：{}", e), Lang::En => format!("Speaker error: {}", e) };
                     return;
                 }
             };
@@ -1195,12 +1286,12 @@ impl MicroboostApp {
                         .map(|s| s as f32 / i16::MAX as f32)
                         .collect();
                     if loaded.is_empty() {
-                        *status.lock().unwrap() = "Empty recording".to_string();
+                        *status.lock().unwrap() = lang.t("Empty recording", "录音为空").to_string();
                         return;
                     }
                     *samples.lock().unwrap() = loaded;
                 } else {
-                    *status.lock().unwrap() = "Could not read file".to_string();
+                    *status.lock().unwrap() = lang.t("Could not read file", "无法读取文件").to_string();
                     return;
                 }
             }
@@ -1252,14 +1343,14 @@ impl MicroboostApp {
                                 }
                             }
                             drop(stream);
-                            *status.lock().unwrap() = "Ready".to_string();
+                            *status.lock().unwrap() = lang.t("Ready", "就绪").to_string();
                         });
                     } else {
-                        *status.lock().unwrap() = "Failed to start playback".to_string();
+                        *status.lock().unwrap() = lang.t("Failed to start playback", "启动播放失败").to_string();
                     }
                 }
                 Err(e) => {
-                    *status.lock().unwrap() = format!("Playback error: {}", e);
+                    *status.lock().unwrap() = match lang { Lang::Zh => format!("播放错误：{}", e), Lang::En => format!("Playback error: {}", e) };
                 }
             }
         }
@@ -1348,24 +1439,24 @@ impl eframe::App for MicroboostApp {
 
 impl MicroboostApp {
     fn show_setup_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Setup Required");
+        ui.heading(self.lang.t("Setup Required", "需要安装组件"));
         ui.add_space(12.0);
 
-        ui.label("Microboost needs VB-CABLE (free) to route boosted audio to other apps.");
+        ui.label(self.lang.t("Microboost needs VB-CABLE (free) to route boosted audio to other apps.", "Microboost 需要 VB-CABLE（免费）来把增强后的音频传给其他应用。"));
         ui.add_space(8.0);
-        ui.label("VB-CABLE creates a virtual microphone that apps like Discord, Teams, etc. can use.");
+        ui.label(self.lang.t("VB-CABLE creates a virtual microphone that apps like Discord, Teams, etc. can use.", "VB-CABLE 会创建一个虚拟麦克风，供 Discord、Teams 等应用使用。"));
         ui.add_space(16.0);
 
-        ui.label("What will happen:");
-        ui.label("  1. Download VB-CABLE (~1 MB)");
-        ui.label("  2. Install it (admin prompt)");
-        ui.label("  3. A new \"CABLE Output\" mic appears in Windows");
+        ui.label(self.lang.t("What will happen:", "接下来将会："));
+        ui.label(self.lang.t("  1. Download VB-CABLE (~1 MB)", "  1. 下载 VB-CABLE（约 1 MB）"));
+        ui.label(self.lang.t("  2. Install it (admin prompt)", "  2. 安装驱动（需要管理员权限）"));
+        ui.label(self.lang.t("  3. A new \"CABLE Output\" mic appears in Windows", "  3. Windows 中会出现新的 \"CABLE Output\" 麦克风"));
         ui.add_space(16.0);
 
         let btn = ui.add_sized(
             [320.0, 40.0],
             egui::Button::new(
-                egui::RichText::new("Install VB-CABLE")
+                egui::RichText::new(self.lang.t("Install VB-CABLE", "安装 VB-CABLE"))
                     .color(egui::Color32::WHITE)
                     .strong(),
             )
@@ -1376,50 +1467,50 @@ impl MicroboostApp {
         }
 
         ui.add_space(8.0);
-        if ui.link("Already have a virtual cable? Skip setup").clicked() {
+        if ui.link(self.lang.t("Already have a virtual cable? Skip setup", "已经有虚拟声卡了？跳过安装")).clicked() {
             self.setup_state = SetupState::Ready;
             self.refresh_devices();
         }
     }
 
     fn show_progress_screen(&self, ui: &mut egui::Ui) {
-        ui.heading("Setting up VB-CABLE...");
+        ui.heading(self.lang.t("Setting up VB-CABLE...", "正在安装 VB-CABLE..."));
         ui.add_space(20.0);
         ui.spinner();
         ui.add_space(12.0);
         let status = self.status.lock().unwrap().clone();
         ui.label(&status);
         ui.add_space(8.0);
-        ui.label("An admin prompt may appear — please accept it.");
+        ui.label(self.lang.t("An admin prompt may appear — please accept it.", "可能会弹出管理员权限提示，请点击同意。"));
     }
 
     fn show_failed_screen(&mut self, ui: &mut egui::Ui, err: &str) {
-        ui.heading("Setup Failed");
+        ui.heading(self.lang.t("Setup Failed", "安装失败"));
         ui.add_space(12.0);
         ui.colored_label(egui::Color32::from_rgb(220, 80, 80), err);
         ui.add_space(16.0);
 
-        if ui.button("Retry").clicked() {
+        if ui.button(self.lang.t("Retry", "重试")).clicked() {
             self.start_vbcable_install();
         }
         ui.add_space(8.0);
-        if ui.link("Skip — I'll set up a virtual cable manually").clicked() {
+        if ui.link(self.lang.t("Skip — I'll set up a virtual cable manually", "跳过——我将手动配置虚拟声卡")).clicked() {
             self.setup_state = SetupState::Ready;
             self.refresh_devices();
         }
     }
 
     fn show_main_screen(&mut self, ui: &mut egui::Ui) {
-        ui.heading("Microphone Boost");
+        ui.heading(self.lang.t("Microphone Boost", "麦克风增强"));
         ui.add_space(4.0);
 
         // Input device
         ui.horizontal(|ui| {
-            ui.label("Microphone");
+            ui.label(self.lang.t("Microphone", "麦克风"));
             if let Some(name) = self.input_devices.get(self.selected_input) {
                 if self.device_profiles.contains_key(name) {
                     ui.label(
-                        egui::RichText::new("(saved profile)")
+                        egui::RichText::new(self.lang.t("(saved profile)", "（已保存配置）"))
                             .small()
                             .color(egui::Color32::from_rgb(120, 180, 120)),
                     );
@@ -1433,7 +1524,7 @@ impl MicroboostApp {
                 self.input_devices
                     .get(self.selected_input)
                     .cloned()
-                    .unwrap_or("No input devices".to_string()),
+                    .unwrap_or_else(|| self.lang.t("No input devices", "无输入设备").to_string()),
             )
             .show_ui(ui, |ui| {
                 for (i, name) in self.input_devices.iter().enumerate() {
@@ -1480,7 +1571,7 @@ impl MicroboostApp {
         let boost_presets = [10, 25, 50, 100, 150, 200, 300, 400, 500];
         let prev_boost = self.boost;
         ui.horizontal(|ui| {
-            ui.label("Boost:");
+            ui.label(self.lang.t("Boost:", "增强："));
             let drag = ui.add(
                 egui::DragValue::new(&mut self.boost)
                     .range(10..=1000)
@@ -1550,7 +1641,7 @@ impl MicroboostApp {
                 let cal_btn = ui.add_sized(
                     [340.0, 28.0],
                     egui::Button::new(
-                        egui::RichText::new("Auto-Calibrate (detect my voice level)")
+                        egui::RichText::new(self.lang.t("Auto-Calibrate (detect my voice level)", "自动校准（检测我的语音音量）"))
                             .color(egui::Color32::WHITE),
                     )
                     .fill(egui::Color32::from_rgb(100, 80, 180)),
@@ -1570,12 +1661,12 @@ impl MicroboostApp {
                     ui.set_width(340.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(255, 200, 60),
-                        "Speak now at your normal volume:",
+                        self.lang.t("Speak now at your normal volume:", "请用正常音量说话："),
                     );
                     ui.add_space(2.0);
                     ui.label(
                         egui::RichText::new(
-                            CALIBRATION_PHRASES[self.cal_phrase_idx],
+                            calibration_phrases(self.lang)[self.cal_phrase_idx],
                         )
                         .italics(),
                     );
@@ -1616,8 +1707,8 @@ impl MicroboostApp {
 
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        ui.label(format!("{:.1}s remaining", remaining));
-                        if ui.small_button("Cancel").clicked() {
+                        ui.label(match self.lang { Lang::Zh => format!("剩余 {:.1} 秒", remaining), Lang::En => format!("{:.1}s remaining", remaining) });
+                        if ui.small_button(self.lang.t("Cancel", "取消")).clicked() {
                             self.cancel_calibration();
                         }
                     });
@@ -1632,11 +1723,18 @@ impl MicroboostApp {
                     ui.set_width(340.0);
                     ui.colored_label(
                         egui::Color32::from_rgb(100, 200, 100),
-                        format!(
-                            "Recommended boost: {:.1}x ({}%)",
-                            boost_val as f32 / 100.0,
-                            boost_val
-                        ),
+                        match self.lang {
+                            Lang::Zh => format!(
+                                "推荐增强：{:.1}x（{}%）",
+                                boost_val as f32 / 100.0,
+                                boost_val
+                            ),
+                            Lang::En => format!(
+                                "Recommended boost: {:.1}x ({}%)",
+                                boost_val as f32 / 100.0,
+                                boost_val
+                            ),
+                        },
                     );
 
                     // Visual level comparison
@@ -1649,7 +1747,7 @@ impl MicroboostApp {
 
                     // Your voice level
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Your mic ").small());
+                        ui.label(egui::RichText::new(self.lang.t("Your mic ", "你的麦克风 ")).small());
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(bar_width, 10.0), egui::Sense::hover(),
                         );
@@ -1673,7 +1771,7 @@ impl MicroboostApp {
 
                     // Boosted level
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Boosted  ").small());
+                        ui.label(egui::RichText::new(self.lang.t("Boosted  ", "增强后  ")).small());
                         let (rect, _) = ui.allocate_exact_size(
                             egui::vec2(bar_width, 10.0), egui::Sense::hover(),
                         );
@@ -1692,22 +1790,23 @@ impl MicroboostApp {
                     ui.horizontal(|ui| {
                         ui.label(egui::RichText::new(format!("           {:.1} dBFS", boosted_db)).small()
                             .color(egui::Color32::from_rgb(60, 200, 60)));
-                        ui.label(egui::RichText::new(format!("  | target: {:.1} dBFS", target_db)).small()
+                        ui.label(egui::RichText::new(match self.lang { Lang::Zh => format!("  | 目标：{:.1} dBFS", target_db), Lang::En => format!("  | target: {:.1} dBFS", target_db) }).small()
                             .color(egui::Color32::from_rgb(255, 200, 60)));
                     });
 
                     if boost_val >= 500 {
                         ui.label(
-                            egui::RichText::new(
+                            egui::RichText::new(self.lang.t(
                                 "Capped at 5x. Use manual entry above for higher values.",
-                            )
+                                "上限为 5x，如需更高请在上方手动输入。",
+                            ))
                             .small()
                             .color(egui::Color32::from_rgb(180, 180, 120)),
                         );
                     }
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Accept").clicked() {
+                        if ui.button(self.lang.t("Accept", "应用")).clicked() {
                             self.boost = boost_val;
                             if *self.pipeline_active.lock().unwrap() {
                                 self.update_gain();
@@ -1717,10 +1816,10 @@ impl MicroboostApp {
                             self.save_current_profile();
                             self.cal_phase = CalibrationPhase::Idle;
                         }
-                        if ui.button("Re-calibrate").clicked() {
+                        if ui.button(self.lang.t("Re-calibrate", "重新校准")).clicked() {
                             self.start_calibration();
                         }
-                        if ui.button("Dismiss").clicked() {
+                        if ui.button(self.lang.t("Dismiss", "关闭")).clicked() {
                             self.cal_phase = CalibrationPhase::Idle;
                         }
                     });
@@ -1740,10 +1839,10 @@ impl MicroboostApp {
                 ui.set_width(340.0);
                 ui.colored_label(
                     egui::Color32::from_rgb(255, 200, 60),
-                    "Stay SILENT — capturing background noise...",
+                    self.lang.t("Stay SILENT — capturing background noise...", "请保持安静——正在采集背景噪声..."),
                 );
-                ui.label(format!("{:.1}s remaining", remaining));
-                if ui.small_button("Cancel").clicked() {
+                ui.label(match self.lang { Lang::Zh => format!("剩余 {:.1} 秒", remaining), Lang::En => format!("{:.1}s remaining", remaining) });
+                if ui.small_button(self.lang.t("Cancel", "取消")).clicked() {
                     self.cancel_noise_calibration();
                 }
             });
@@ -1756,7 +1855,7 @@ impl MicroboostApp {
 
                 let prev_enabled = gate.enabled;
                 let mut enabled = gate.enabled;
-                ui.checkbox(&mut enabled, "Noise Gate");
+                ui.checkbox(&mut enabled, self.lang.t("Noise Gate", "噪声门"));
                 gate.enabled = enabled && is_calibrated;
                 if gate.enabled != prev_enabled {
                     ng_changed = true;
@@ -1765,7 +1864,7 @@ impl MicroboostApp {
 
                 if is_calibrated {
                     ui.label(
-                        egui::RichText::new(format!("floor: {:.0} dB", floor_db))
+                        egui::RichText::new(match self.lang { Lang::Zh => format!("底噪：{:.0} dB", floor_db), Lang::En => format!("floor: {:.0} dB", floor_db) })
                             .small()
                             .color(if enabled {
                                 egui::Color32::from_rgb(100, 200, 100)
@@ -1775,12 +1874,12 @@ impl MicroboostApp {
                     );
                 } else {
                     ui.label(
-                        egui::RichText::new("(not calibrated)")
+                        egui::RichText::new(self.lang.t("(not calibrated)", "（未校准）"))
                             .small()
                             .color(egui::Color32::GRAY),
                     );
                 }
-                if ui.small_button("Calibrate").clicked() {
+                if ui.small_button(self.lang.t("Calibrate", "校准")).clicked() {
                     self.start_noise_calibration();
                 }
             });
@@ -1793,9 +1892,9 @@ impl MicroboostApp {
 
         // Start/Stop
         let btn_text = if self.is_active {
-            "Stop Boost"
+            self.lang.t("Stop Boost", "停止增强")
         } else {
-            "Start Boost"
+            self.lang.t("Start Boost", "开始增强")
         };
         let btn_color = if self.is_active {
             egui::Color32::from_rgb(200, 60, 60)
@@ -1828,7 +1927,10 @@ impl MicroboostApp {
                 .unwrap_or("CABLE Output".to_string());
             ui.colored_label(
                 egui::Color32::from_rgb(100, 200, 100),
-                format!("In Discord/Teams/etc, select \"{}\" as your mic", cable_name),
+                match self.lang {
+                    Lang::Zh => format!("在 Discord/Teams 等应用中，将麦克风选择为 \"{}\"", cable_name),
+                    Lang::En => format!("In Discord/Teams/etc, select \"{}\" as your mic", cable_name),
+                },
             );
         }
 
@@ -1865,9 +1967,9 @@ impl MicroboostApp {
             // Legend
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new("---").small().color(in_color));
-                ui.label(egui::RichText::new("Input").small());
+                ui.label(egui::RichText::new(self.lang.t("Input", "输入")).small());
                 ui.label(egui::RichText::new("---").small().color(out_color));
-                ui.label(egui::RichText::new("Output (boosted)").small());
+                ui.label(egui::RichText::new(self.lang.t("Output (boosted)", "输出（已增强）")).small());
             });
 
             let (rect, _) = ui.allocate_exact_size(
@@ -1967,14 +2069,14 @@ impl MicroboostApp {
         ui.add_space(4.0);
 
         // Profiles
-        ui.collapsing("Saved Profiles", |ui| {
+        ui.collapsing(self.lang.t("Saved Profiles", "已保存配置"), |ui| {
             let current_device = self.input_devices.get(self.selected_input).cloned();
             let mut to_delete: Option<String> = None;
             let mut to_load: Option<(String, u32)> = None;
 
             if self.device_profiles.is_empty() {
                 ui.label(
-                    egui::RichText::new("No saved profiles yet. Calibrate or start boost to save one.")
+                    egui::RichText::new(self.lang.t("No saved profiles yet. Calibrate or start boost to save one.", "还没有保存的配置。校准或开始增强后会自动保存。"))
                         .small()
                         .color(egui::Color32::GRAY),
                 );
@@ -2005,12 +2107,12 @@ impl MicroboostApp {
                             );
                         } else if ui
                             .link(egui::RichText::new(&label).small())
-                            .on_hover_text("Click to load this profile's boost level")
+                            .on_hover_text(self.lang.t("Click to load this profile's boost level", "点击加载该配置的增强倍数"))
                             .clicked()
                         {
                             to_load = Some((name.clone(), profile.boost));
                         }
-                        if ui.small_button("x").on_hover_text("Delete profile").clicked() {
+                        if ui.small_button("x").on_hover_text(self.lang.t("Delete profile", "删除配置")).clicked() {
                             to_delete = Some(name.clone());
                         }
                     });
@@ -2031,7 +2133,7 @@ impl MicroboostApp {
 
             ui.add_space(4.0);
             ui.horizontal(|ui| {
-                if ui.small_button("Save current").on_hover_text("Save boost for current mic").clicked() {
+                if ui.small_button(self.lang.t("Save current", "保存当前")).on_hover_text(self.lang.t("Save boost for current mic", "保存当前麦克风的增强设置")).clicked() {
                     self.save_current_profile();
                 }
             });
@@ -2046,9 +2148,9 @@ impl MicroboostApp {
                     .recording_start
                     .map(|s| s.elapsed().as_secs() as u32)
                     .unwrap_or(0);
-                format!("Stop ({:02}:{:02})", elapsed / 60, elapsed % 60)
+                format!("{} ({:02}:{:02})", self.lang.t("Stop", "停止"), elapsed / 60, elapsed % 60)
             } else {
-                "Record Test".to_string()
+                self.lang.t("Record Test", "测试录音").to_string()
             };
 
             if ui.button(&rec_text).clicked() {
@@ -2060,17 +2162,17 @@ impl MicroboostApp {
             }
 
             if ui
-                .add_enabled(self.last_recording.is_some(), egui::Button::new("Play"))
+                .add_enabled(self.last_recording.is_some(), egui::Button::new(self.lang.t("Play", "播放")))
                 .clicked()
             {
                 self.play_recording();
             }
 
-            if ui.button("Folder").clicked() {
+            if ui.button(self.lang.t("Folder", "录音文件夹")).clicked() {
                 self.open_folder();
             }
 
-            if ui.button("Refresh Devices").clicked() {
+            if ui.button(self.lang.t("Refresh Devices", "刷新设备")).clicked() {
                 self.refresh_devices();
             }
         });
@@ -2087,3 +2189,4 @@ impl MicroboostApp {
         );
     }
 }
+
